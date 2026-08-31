@@ -1,0 +1,13 @@
+# Bundle layer for dsh-model-pin. Configure from your profile patch with an
+# override row:
+#
+# - id: model-pin
+#   config:
+#     providers:
+#       llamacpp:
+#         allow: [qwen3.8-q4-long]
+- insert:
+    - id: model-pin
+      name: dsh-model-pin
+      config:
+        providers: {}

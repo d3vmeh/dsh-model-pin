@@ -1,0 +1,17 @@
+{
+  "name": "dsh-model-pin",
+  "version": "0.1.0",
+  "description": "DeepSeek Harness plugin: keep every model request inside an allowed set per provider, redirect or refuse the rest, and warn when a request would make a llama.cpp router reload models",
+  "type": "module",
+  "main": "src/index.js",
+  "files": ["src", "cordis.patch.yml", "README.md", "LICENSE"],
+  "license": "MIT",
+  "author": "d3vmeh",
+  "repository": { "type": "git", "url": "git+https://github.com/d3vmeh/dsh-model-pin.git" },
+  "keywords": ["dsh-plugin", "deepseek-harness", "model", "local-llm"],
+  "engines": { "node": ">=22" },
+  "dsh": { "bundle": { "patch": "./cordis.patch.yml" } },
+  "dependencies": { "@deepseek-ai/schemastery": "^3.18.1" },
+  "devDependencies": { "vitest": "^4.1.11" },
+  "scripts": { "test": "vitest run" }
+}
