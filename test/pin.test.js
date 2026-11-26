@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest'
 import {
-  Config, PinRejectError, apply, createEnforcer, createSwitchWatch, name, resolveProviders, validateConfig,
+  Config, PinRejectError, apply, createEnforcer, createPinner, createSwitchWatch, name, resolveProviders, validateConfig,
 } from '../src/index.js'
 
 describe('scaffolding', () => {
@@ -42,12 +42,13 @@ describe('enforcement', () => {
     expect(out.reasoningEffort).toBe('low')
     expect(logs).toHaveLength(0)
   })
-  it('disallowed model redirects to the fallback, keeping other fields', async () => {
+  it('disallowed model redirects to the fallback, dropping the effort the fallback may not support', async () => {
     const { listener, logs } = setup()
-    const out = await listener(payload(), () => Promise.resolve(seed('llamacpp', 'bad')))
+    const out = await listener(payload(), () => Promise.resolve(Object.freeze({ ...seed('llamacpp', 'bad'), maxTokens: 512 })))
     expect(out.model).toBe('good')
     expect(out.provider).toBe('llamacpp')
-    expect(out.reasoningEffort).toBe('low')
+    expect(out.maxTokens).toBe(512)
+    expect('reasoningEffort' in out).toBe(false)
     expect(logs[0]).toContain('redirecting bad -> good')
   })
   it('unconfigured provider is untouched', async () => {
@@ -173,5 +174,125 @@ describe('review polish', () => {
     const listener = createEnforcer({ providers, log: () => { throw new Error('log dead') } })
     const out = await listener({ agent: { id: 's' }, turn: 1 }, () => Promise.resolve(Object.freeze({ provider: 'llamacpp', model: 'bad' })))
     expect(out.model).toBe('good')
+  })
+})
+
+// dsh 0.2.x: the route is fixed from agent.model.current() before agent/request
+// runs, and agent/request may no longer change it.
+function fakeAgent(provider, model, reasoningEffort) {
+  let sel = { provider, model, ...(reasoningEffort === undefined ? {} : { reasoningEffort }) }
+  const selects = []
+  return {
+    id: 'session-abc123',
+    session: { id: 'session-abc123' },
+    selects,
+    model: { current: () => ({ ...sel }), select: (s) => { selects.push(s); sel = { ...s } } },
+  }
+}
+
+describe('0.2.x pinning through agent.model.select()', () => {
+  const setup = (over = {}) => {
+    const logs = []
+    const providers = resolveProviders({ providers: { llamacpp: { allow: ['good', 'also-good'], ...over } } })
+    return { logs, pin: createPinner({ providers, log: (l) => logs.push(l) }) }
+  }
+  it('selects the fallback for a disallowed model, without the old effort', () => {
+    const { pin, logs } = setup()
+    const agent = fakeAgent('llamacpp', 'bad', 'xhigh')
+    pin(agent)
+    expect(agent.selects).toEqual([{ provider: 'llamacpp', model: 'good' }])
+    expect(logs[0]).toContain('redirecting bad -> good')
+  })
+  it('leaves allowed models, other providers, reject mode and 0.1.x agents alone', () => {
+    const { pin, logs } = setup()
+    const allowed = fakeAgent('llamacpp', 'also-good')
+    const other = fakeAgent('other', 'anything')
+    pin(allowed); pin(other); pin({ id: 'old' }); pin(undefined)
+    expect(allowed.selects).toHaveLength(0)
+    expect(other.selects).toHaveLength(0)
+    const r = setup({ action: 'reject' })
+    const bad = fakeAgent('llamacpp', 'bad')
+    r.pin(bad)
+    expect(bad.selects).toHaveLength(0)
+    expect(logs).toHaveLength(0)
+  })
+  it('a throwing select is contained and logged', () => {
+    const { pin, logs } = setup()
+    const agent = fakeAgent('llamacpp', 'bad')
+    agent.model.select = () => { throw new Error('closed') }
+    expect(() => pin(agent)).not.toThrow()
+    expect(logs[0]).toContain('internal error')
+  })
+  it('enforcer leaves the route alone on 0.2.x in redirect mode and re-pins for the next step', async () => {
+    const logs = []
+    const providers = resolveProviders({ providers: { llamacpp: { allow: ['good'] } } })
+    const listener = createEnforcer({ providers, log: (l) => logs.push(l), pin: createPinner({ providers, log: (l) => logs.push(l) }) })
+    const agent = fakeAgent('llamacpp', 'bad')
+    const out = await listener({ agent, turn: 1, step: 1 }, () => Promise.resolve(seed('llamacpp', 'bad')))
+    expect(out.model).toBe('bad')
+    expect(agent.selects[0].model).toBe('good')
+    expect(logs.join('\n')).toContain('already fixed')
+  })
+  it('enforcer keeps replacing the config for 0.1.x agents even with a pinner passed', async () => {
+    const providers = resolveProviders({ providers: { llamacpp: { allow: ['good'] } } })
+    const listener = createEnforcer({ providers, log: () => {}, pin: createPinner({ providers, log: () => {} }) })
+    const out = await listener({ agent: { id: 'session-old' }, turn: 1 }, () => Promise.resolve(seed('llamacpp', 'bad')))
+    expect(out.model).toBe('good')
+  })
+  it('enforcer still rejects on 0.2.x', async () => {
+    const providers = resolveProviders({ providers: { llamacpp: { allow: ['good'], action: 'reject' } } })
+    const listener = createEnforcer({ providers, log: () => {} })
+    await expect(listener({ agent: fakeAgent('llamacpp', 'bad'), turn: 1 }, () => Promise.resolve(seed('llamacpp', 'bad'))))
+      .rejects.toBeInstanceOf(PinRejectError)
+  })
+})
+
+describe('apply on 0.2.x', () => {
+  function fakeCtx() {
+    const listeners = {}
+    return {
+      ctx: {
+        on: (ev, fn) => { (listeners[ev] ??= []).push(fn); return () => {} },
+        effect: (f) => f(),
+        logger: { info: () => {}, exporter: () => {} },
+      },
+      fire: (ev, ...args) => listeners[ev]?.forEach((fn) => fn(...args)),
+      listeners,
+    }
+  }
+  const config = { providers: { llamacpp: { allow: ['good'] } } }
+  it('pins on agent/created and agent/inbox/claimed synchronously', () => {
+    const f = fakeCtx()
+    apply(f.ctx, config)
+    const a = fakeAgent('llamacpp', 'bad')
+    f.fire('agent/created', { agent: a })
+    expect(a.selects).toHaveLength(1)
+    const b = fakeAgent('llamacpp', 'bad')
+    f.fire('agent/inbox/claimed', { agent: b, message: {}, turn: 1 })
+    expect(b.selects).toHaveLength(1)
+  })
+  it('an agent/created payload without a session is still pinned and does not throw', () => {
+    const f = fakeCtx()
+    apply(f.ctx, config)
+    const a = fakeAgent('llamacpp', 'bad')
+    delete a.session
+    expect(() => f.fire('agent/created', { agent: a })).not.toThrow()
+    expect(a.selects).toHaveLength(1)
+  })
+  it('a later model/selection event re-pins after the append finishes', async () => {
+    const f = fakeCtx()
+    apply(f.ctx, config)
+    const a = fakeAgent('llamacpp', 'good')
+    f.fire('agent/created', { agent: a })
+    a.model.select({ provider: 'llamacpp', model: 'bad' })   // the picker, mid-turn
+    a.selects.length = 0
+    f.fire('session/event', a.session, { type: 'model/selection', data: {} })
+    expect(a.selects).toHaveLength(0)                        // never inside the append
+    await Promise.resolve()
+    expect(a.selects).toEqual([{ provider: 'llamacpp', model: 'good' }])
+    f.fire('session/event', a.session, { type: 'user/message', data: {} })
+    f.fire('session/event', { id: 'unknown' }, { type: 'model/selection', data: {} })
+    await Promise.resolve()
+    expect(a.selects).toHaveLength(1)
   })
 })

@@ -42,14 +42,55 @@ export class PinRejectError extends Error {}
 
 const shortId = (id) => (id === undefined ? 'unknown' : String(id).replace(/^session-/, '').slice(0, 8))
 
+/** Remember a key once, capped so long-lived processes do not grow without bound. */
+function onceSet() {
+  const seen = new Set()
+  return (key) => {
+    if (seen.has(key)) return false
+    if (seen.size >= 1000) seen.delete(seen.values().next().value)
+    seen.add(key)
+    return true
+  }
+}
+
+const safeLog = (log, line) => { try { log(line) } catch { /* logging must not unpin the request */ } }
+
+/**
+ * dsh 0.2.x fixes each step's route from agent.model.current() before
+ * agent/request runs, so redirects go through agent.model.select(). A no-op
+ * for allowed models, unconfigured providers, reject mode, and 0.1.x agents
+ * (which have no agent.model).
+ */
+export function createPinner({ providers, log }) {
+  const first = onceSet()
+  return (agent) => {
+    try {
+      const sel = agent?.model?.current?.()
+      const cfg = sel && providers[sel.provider]
+      if (!cfg || cfg.action === 'reject' || cfg.allow.includes(sel.model)) return
+      // The old effort is dropped: the fallback may not support it, and dsh
+      // would then fail every step on this saved selection.
+      agent.model.select({ provider: sel.provider, model: cfg.fallback })
+      if (first(`${agent.id}:${sel.provider}:${sel.model}`)) {
+        safeLog(log, `model-pin: ${sel.provider} session=${shortId(agent.id)} redirecting ${sel.model} -> ${cfg.fallback} (not in allow)`)
+      }
+    } catch (error) {
+      safeLog(log, `model-pin: internal error ${error?.stack ?? error}`)
+    }
+  }
+}
+
 /**
  * agent/request waterfall listener. Resolves the config the machine would use,
- * then pins it: allowed models pass untouched, others are redirected to the
- * fallback (logged once per session and model) or refused. The seed from
- * next() is deep-frozen by dsh, so replacements are fresh objects.
+ * then pins it: allowed models pass untouched, others are refused (reject) or
+ * redirected to the fallback with the adapter's default effort. On 0.1.x the redirect replaces the config (the
+ * seed is deep-frozen, so it is a fresh object). On 0.2.x dsh throws if this
+ * listener changes the route, so a disallowed model reaching here means the
+ * early pin missed: the request goes through as fixed and later steps are
+ * moved to the fallback.
  */
-export function createEnforcer({ providers, log }) {
-  const logged = new Set()
+export function createEnforcer({ providers, log, pin }) {
+  const first = onceSet()
   return async (payload, next) => {
     const resolved = await next()
     try {
@@ -59,19 +100,22 @@ export function createEnforcer({ providers, log }) {
         throw new PinRejectError(
           `model-pin: model "${resolved.model}" is not in the allowed set for provider "${resolved.provider}" (allowed: ${cfg.allow.join(', ')})`)
       }
-      const replacement = { ...resolved, model: cfg.fallback }
       const key = `${payload.agent?.id}:${resolved.provider}:${resolved.model}`
-      if (!logged.has(key)) {
-        if (logged.size >= 1000) logged.delete(logged.values().next().value)
-        logged.add(key)
-        try {
-          log(`model-pin: ${resolved.provider} session=${shortId(payload.agent?.id)} turn ${payload.turn} redirecting ${resolved.model} -> ${cfg.fallback} (not in allow)`)
-        } catch { /* logging must not unpin the request */ }
+      if (typeof payload.agent?.model?.select === 'function') {
+        pin?.(payload.agent)
+        if (first(key)) {
+          safeLog(log, `model-pin: ${resolved.provider} session=${shortId(payload.agent.id)} turn ${payload.turn} ${resolved.model} was already fixed for this step; later steps use ${cfg.fallback}`)
+        }
+        return resolved
       }
-      return replacement
+      if (first(key)) {
+        safeLog(log, `model-pin: ${resolved.provider} session=${shortId(payload.agent?.id)} turn ${payload.turn} redirecting ${resolved.model} -> ${cfg.fallback} (not in allow)`)
+      }
+      const { reasoningEffort: _dropped, ...rest } = resolved   // see createPinner
+      return { ...rest, model: cfg.fallback }
     } catch (error) {
       if (error instanceof PinRejectError) throw error
-      try { log(`model-pin: internal error ${error?.stack ?? error}`) } catch { /* never break a turn */ }
+      safeLog(log, `model-pin: internal error ${error?.stack ?? error}`)
       return resolved
     }
   }
@@ -119,6 +163,22 @@ export function apply(ctx, config = {}) {
     },
   })
   const log = (line) => ctx.logger.info(line)
-  ctx.effect(() => ctx.on('agent/request', createEnforcer({ providers, log })), 'model-pin: enforcement')
+  const pin = createPinner({ providers, log })
+  // 0.2.x: pin when an agent appears (new or resumed) and when a step
+  // claims input, which runs synchronously just before the step reads its route.
+  // A model/selection recorded later (the picker mid-turn) is re-pinned once the
+  // append finishes, since dsh refuses an append from inside session/event.
+  const agents = new WeakMap()
+  ctx.effect(() => ctx.on('agent/created', ({ agent }) => {
+    if (agent?.session) agents.set(agent.session, agent)
+    pin(agent)
+  }), 'model-pin: pin on create')
+  ctx.effect(() => ctx.on('agent/inbox/claimed', ({ agent }) => { pin(agent) }), 'model-pin: pin on claim')
+  ctx.effect(() => ctx.on('session/event', (session, event) => {
+    if (event?.type !== 'model/selection') return
+    const agent = agents.get(session)
+    if (agent) queueMicrotask(() => pin(agent))
+  }), 'model-pin: pin on selection')
+  ctx.effect(() => ctx.on('agent/request', createEnforcer({ providers, log, pin })), 'model-pin: enforcement')
   ctx.effect(() => ctx.on('llm/stream', createSwitchWatch({ providers, log })), 'model-pin: switch watch')
 }

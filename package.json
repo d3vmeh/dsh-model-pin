@@ -1,6 +1,6 @@
 {
   "name": "dsh-model-pin",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "DeepSeek Harness plugin: keep every model request inside an allowed set per provider, redirect or refuse the rest, and warn when a request would make a llama.cpp router reload models",
   "type": "module",
   "main": "src/index.js",
