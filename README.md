@@ -19,7 +19,9 @@ Works with dsh 0.1.x and 0.2.x. The two hook in differently:
 dsh plugin --profile web add dsh-model-pin
 ```
 
-Then in `~/.dsh/profiles/web/cordis.patch.yml`:
+In the desktop app, install `dsh-model-pin` from the Plugins page instead.
+
+Then in `~/.dsh/profiles/web/cordis.patch.yml` (`profiles/desktop` for the desktop app). A new file ends with a line that is only `[]`. Replace that line, because dsh won't start if there is anything after it.
 
 ```yaml
 - id: model-pin
@@ -32,14 +34,18 @@ Then in `~/.dsh/profiles/web/cordis.patch.yml`:
         warnOnSwitch: true
 ```
 
-Unconfigured providers are never touched.
+Unconfigured providers are never touched. Restart dsh after saving the file.
 
 ## What it looks like
+
+The plugin prints these lines in the terminal where dsh runs:
 
 ```
 model-pin: llamacpp session=059a680f turn 3 redirecting qwen3.8 -> qwen3.8-q4-long (not in allow)
 model-pin: llamacpp model switch qwen3.8-q4-long -> qwen3.8-fast (a --models-max 1 router reloads now; the previous model's prompt cache is lost)
 ```
+
+The desktop app has no terminal. There you can see these lines with `/logs` if you also install [dsh-logbook](https://github.com/d3vmeh/dsh-logbook).
 
 With `action: reject`, a disallowed request fails the turn with a clear message instead (`model-pin: model "x" is not in the allowed set for provider "llamacpp" (allowed: ...)`), and dsh's retry never loops on it.
 
