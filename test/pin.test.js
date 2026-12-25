@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest'
+import { describe, it, expect, vi } from 'vitest'
 import {
   Config, PinRejectError, apply, createEnforcer, createPinner, createSwitchWatch, name, resolveProviders, validateConfig,
 } from '../src/index.js'
@@ -127,29 +127,87 @@ describe('switch warning', () => {
 describe('apply', () => {
   function fakeCtx() {
     const listeners = {}
-    const state = {}
+    const state = { disposers: [] }
     return {
       ctx: {
         on: (ev, fn) => { (listeners[ev] ??= []).push(fn); return () => {} },
-        effect: (f) => f(),
+        effect: (f) => { state.disposers.push(f()) },
         logger: { info: () => {}, exporter: (e) => { state.exporter = e } },
       },
       listeners, state,
     }
   }
-  it('registers both listeners and a self-filtering exporter', () => {
+  it('registers both listeners and an exporter', () => {
     const f = fakeCtx()
     apply(f.ctx, { providers: { llamacpp: { allow: ['a'] } } })
     expect(Object.keys(f.listeners)).toEqual(expect.arrayContaining(['agent/request', 'llm/stream']))
-    const printed = []
-    const orig = console.log
-    console.log = (l) => printed.push(l)
+  })
+  it('prints only its own log lines, on stderr and never on stdout', () => {
+    const f = fakeCtx(); apply(f.ctx, { providers: { llamacpp: { allow: ['a'] } } })
+    const exporter = f.state.exporter
+    const err = vi.spyOn(process.stderr, 'write').mockImplementation((_line, done) => { done?.(); return true })
+    const out = vi.spyOn(process.stdout, 'write').mockImplementation(() => true)
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {})
     try {
-      f.state.exporter.export({ args: ['model-pin: hello'] })
-      f.state.exporter.export({ args: ['other: no'] })
-      f.state.exporter.export({ args: [7] })
-    } finally { console.log = orig }
-    expect(printed).toEqual(['model-pin: hello'])
+      exporter.export({ args: ['model-pin: hello'] })
+      exporter.export({ args: ['other-plugin: hello'] })
+      exporter.export({ args: [new Error('not a string')] })
+      expect(err.mock.calls.map(([line]) => line)).toEqual(['model-pin: hello\n'])
+      expect(out).not.toHaveBeenCalled()
+      expect(log).not.toHaveBeenCalled()
+    } finally { err.mockRestore(); out.mockRestore(); log.mockRestore(); for (const d of f.state.disposers.splice(0)) d?.() }
+  })
+
+  it('survives a closed stderr pipe, and listens for its error only while a line of its own is on its way', async () => {
+    await new Promise((resolve) => setImmediate(resolve))   // lines of earlier tests have settled
+    const before = process.stderr.listenerCount('error')
+    const f = fakeCtx(); apply(f.ctx, { providers: { llamacpp: { allow: ['a'] } } })
+    const exporter = f.state.exporter
+    const callbacks = []
+    const finish = (error) => callbacks.shift()(error)
+    const err = vi.spyOn(process.stderr, 'write').mockImplementation((_line, done) => { callbacks.push(done); return true })
+    try {
+      exporter.export({ args: ['model-pin: hello'] })
+      exporter.export({ args: ['model-pin: hello'] })
+      expect(process.stderr.listenerCount('error')).toBe(before + 1)
+      finish(new Error('write EPIPE'))
+      // Node emits the error one tick after it has called back, so the listener has to outlive the callback.
+      await new Promise((resolve) => process.nextTick(resolve))
+      expect(process.stderr.listenerCount('error')).toBe(before + 1)
+      expect(() => process.stderr.emit('error', new Error('write EPIPE'))).not.toThrow()
+      // The second line is still on its way, so the listener stays after the first one is done.
+      await new Promise((resolve) => setImmediate(resolve))
+      expect(process.stderr.listenerCount('error')).toBe(before + 1)
+      const last = callbacks.shift()
+      last(new Error('write EPIPE')); last(new Error('write EPIPE'))   // a wrapper around stderr may call back twice
+      await new Promise((resolve) => setImmediate(resolve))
+      // dsh's own stderr writes fail as they do without the plugin.
+      expect(process.stderr.listenerCount('error')).toBe(before)
+      exporter.export({ args: ['model-pin: hello'] })   // and the next line of the plugin is covered again
+      expect(process.stderr.listenerCount('error')).toBe(before + 1)
+      callbacks.shift()(null)
+      await new Promise((resolve) => setImmediate(resolve))
+      expect(process.stderr.listenerCount('error')).toBe(before)
+      err.mockImplementation(() => { throw new Error('closed') })
+      expect(() => exporter.export({ args: ['model-pin: hello'] })).not.toThrow()
+      expect(process.stderr.listenerCount('error')).toBe(before)
+    } finally { err.mockRestore(); for (const d of f.state.disposers.splice(0)) d?.() }
+  })
+  it('still listens one tick after the write of a single line has called back, which is when Node reports the error', async () => {
+    await new Promise((resolve) => setImmediate(resolve))
+    const before = process.stderr.listenerCount('error')
+    const f = fakeCtx(); apply(f.ctx, { providers: { llamacpp: { allow: ['a'] } } })
+    const exporter = f.state.exporter
+    let done
+    const err = vi.spyOn(process.stderr, 'write').mockImplementation((_line, callback) => { done = callback; return true })
+    try {
+      exporter.export({ args: ['model-pin: hello'] })
+      done(new Error('write EPIPE'))
+      await new Promise((resolve) => process.nextTick(resolve))
+      expect(process.stderr.listenerCount('error')).toBe(before + 1)
+      await new Promise((resolve) => setImmediate(resolve))
+      expect(process.stderr.listenerCount('error')).toBe(before)
+    } finally { err.mockRestore(); for (const d of f.state.disposers.splice(0)) d?.() }
   })
   it('raw empty config tolerated; invalid config throws at apply', () => {
     expect(() => apply(fakeCtx().ctx, undefined)).not.toThrow()

@@ -153,13 +153,26 @@ export function createSwitchWatch({ providers, log }) {
   }
 }
 
+// stdout carries dsh's answer in headless mode and its protocol with --json, ACP and the SDK, so lines go to stderr.
+// A write to a closed stderr pipe (a tee that died) comes back as an 'error' event, which ends dsh when nobody listens.
+// Listen only while a line of ours is on its way, so dsh's own writes behave as they do without this plugin.
+const swallow = () => {}
+let writing = 0
+const written = () => { if (--writing === 0) process.stderr.off('error', swallow) }
+function print(line) {
+  if (writing++ === 0) process.stderr.on('error', swallow)
+  // Node reports a failed write to the callback first and emits the error on the next tick, before any setImmediate.
+  let once = () => { once = () => {}; setImmediate(written) }
+  try { process.stderr.write(`${line}\n`, () => once()) } catch { once = () => {}; written() }
+}
+
 export function apply(ctx, config = {}) {
   validateConfig(config)
   const providers = resolveProviders(config)
   ctx.logger.exporter({
     export: (m) => {
       const line = m.args?.[0]
-      if (typeof line === 'string' && line.startsWith('model-pin:')) console.log(line)
+      if (typeof line === 'string' && line.startsWith('model-pin:')) print(line)
     },
   })
   const log = (line) => ctx.logger.info(line)
